@@ -8,7 +8,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
-  pages: write
 concurrency:
   group: road-helper
 jobs:
@@ -85,7 +84,6 @@ jobs:
                   except urllib.error.HTTPError as e:
                       if e.code != 409 or i == 3: raise
                       time.sleep(3)
-              api('POST', 'pages/builds')
 
           def last_good():
               """Hours since the file we already have was made."""
