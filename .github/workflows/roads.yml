@@ -1,10 +1,10 @@
 # Road helper for Our Trails (trails.sweeneycreek.com).
-# Once an hour it copies the state's road reports and camera times into roads.json. It touches nothing else.
+# Three times an hour it copies the state's road reports and camera times into roads.json. It touches nothing else.
 # To stop it: Actions tab, Road helper, the three dots, Disable workflow.
 name: Road helper
 on:
   schedule:
-    - cron: '17 * * * *'
+    - cron: '7,27,47 * * * *'
   workflow_dispatch:
 permissions:
   contents: write
