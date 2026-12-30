@@ -21,7 +21,7 @@ jobs:
           ROADS_FILE: roads.json
         run: |
           cat > roads.py <<'PYTHON_END'
-          """Road helper for Our Trails. Copies the Montana Department of Transportation's road reports for our area into one small file, plus the time each of nine highway cameras last sent a picture. It never copies the pictures.
+          """Road helper for Our Trails. Copies the Montana Department of Transportation's road reports for our area into one small file, plus the time each of nine highway cameras last sent a picture and what the weather sensor beside it read. It never copies the pictures.
           If anything looks off it stops with an error and changes nothing, so the last good file stays and the app shows its age."""
           import base64, html, json, os, re, sys, time, urllib.error, urllib.request
           from datetime import datetime, timezone
@@ -64,24 +64,40 @@ jobs:
                   out.append([str(p.get('event_id')), p.get('headline') or 'Notice', p.get('location_description') or p.get('route') or '', text[:600], int(p.get('last_update') or 0)])
               return out
 
+          def reading(f):
+              """[when, air, road, what's falling, wind, gust]. A missing or silly number becomes None, and one bad sensor never stops the rest."""
+              try:
+                  a, s = (f['properties'].get('atmos') or [{}])[0], (f['properties'].get('surface') or [{}])[0]
+                  def num(d, k, lo, hi):
+                      v = (d.get(k) or {}).get('value')
+                      return round(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and lo <= v <= hi else None
+                  fall = (a.get('precip_intensity') or {}).get('value')
+                  t = num(a, 'observation_time', 1e9, 4e9)
+                  return {str(f['id']): [t, num(a, 'air_temperature', -60, 130), num(s, 'surface_temperature', -60, 170), fall[:40] if isinstance(fall, str) else None, num(a, 'wind_speed', 0, 200), num(a, 'wind_gust', 0, 200)]} if t else {}
+              except Exception as e:
+                  print('skipped a reading', e); return {}
+
           def cameras():
               """When each camera last sent a picture. Any trouble here gives an empty list, and the app goes back to linking the state's own pages."""
               try:
                   raw, when = get('/geojson/icons/metadata/icons.rwis.geojson')
                   if (datetime.now(timezone.utc) - when).total_seconds() > 3 * 3600: raise ValueError('the camera list is old: %s' % when)
-                  got = {}
+                  got, wx = {}, {}
                   for f in json.loads(raw)['features']:
+                      here = False
                       for c in f['properties'].get('cameras') or []:
-                          if c.get('id') in CAMS and str(c.get('image', '')).endswith('/rwis_images/%s.jpg' % c['id']) and int(c.get('updateTime') or 0) > 1e9: got[c['id']] = int(c['updateTime'])
-                  return got
+                          if c.get('id') in CAMS and str(c.get('image', '')).endswith('/rwis_images/%s.jpg' % c['id']) and int(c.get('updateTime') or 0) > 1e9: got[c['id']] = int(c['updateTime']); here = True
+                      if here: wx.update(reading(f))
+                  return got, wx
               except Exception as e:
-                  print('::warning::No camera times this hour. %s' % e); return {}
+                  print('::warning::No camera times this hour. %s' % e); return {}, {}
 
           def build():
               kml, t1 = get('/kml/mdt_conditions.kml'); ev, t2 = get('/geojson/icons/metadata/icons.events.geojson'); con, t3 = get('/geojson/icons/metadata/icons.construction.geojson')
               now = datetime.now(timezone.utc); old = min(t1, t2, t3)
               if (now - old).total_seconds() > 3 * 3600: raise SystemExit('The state file is old: %s' % old)
-              return {'got': now.isoformat(timespec='seconds'), 'state': old.isoformat(timespec='seconds'), 'roads': conditions(kml), 'events': events(ev) + events(con, True), 'cams': cameras()}
+              cams, wx = cameras()
+              return {'got': now.isoformat(timespec='seconds'), 'state': old.isoformat(timespec='seconds'), 'roads': conditions(kml), 'events': events(ev) + events(con, True), 'cams': cams, 'wx': wx}
 
           def api(method, path, body=None):
               r = urllib.request.Request('https://api.github.com/repos/%s/%s' % (os.environ['GITHUB_REPOSITORY'], path), method=method, data=json.dumps(body).encode() if body else None, headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'})
@@ -111,7 +127,7 @@ jobs:
                   if show: raise
                   age = last_good(); print('::warning::Nothing changed. %s. The last good copy is %.1f hours old.' % (e, age))
                   sys.exit(1 if age > 6 else 0)  # one missed hour is not worth an email; six is
-              print(len(d['roads']), 'stretches,', len(d['events']), 'notices,', len(d['cams']), 'camera times, state file', d['state'])
+              print(len(d['roads']), 'stretches,', len(d['events']), 'notices,', len(d['cams']), 'camera times,', len(d['wx']), 'readings, state file', d['state'])
               if show: print(json.dumps(d, indent=1))
               else: save(d, os.environ['ROADS_FILE'])
           PYTHON_END
