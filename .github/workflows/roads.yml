@@ -1,0 +1,106 @@
+# Road helper for Our Trails (trails.sweeneycreek.com).
+# Once an hour it copies the state's published road reports into roads.json. It touches nothing else.
+# To stop it: Actions tab, Road helper, the three dots, Disable workflow.
+name: Road helper
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: road-helper
+jobs:
+  roads:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Copy the state road reports into roads.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROADS_FILE: roads.json
+        run: |
+          cat > roads.py <<'PYTHON_END'
+          """Road helper for Our Trails. Copies the Montana Department of Transportation's published road reports for our area into one small file.
+          If anything looks off it stops with an error and changes nothing, so the last good file stays and the app shows its age."""
+          import base64, html, json, os, re, sys, time, urllib.error, urllib.request
+          from datetime import datetime, timezone
+          from email.utils import parsedate_to_datetime
+
+          BASE = os.environ.get('ROADS_BASE', 'https://mt.cdn.iteris-atis.com')
+          WANT = [10840, 10842, 10844, 10848, 10851, 11502, 10673, 10647, 10707, 10704, 10703, 10584, 10585, 10594, 10448, 11445, 10449, 11446, 10450, 11447, 10451, 11448, 10839, 10525, 10528, 10635, 10636]
+          BOX = (45.55, 47.65, -115.0, -113.35)
+
+          def get(path):
+              for i in range(3):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(BASE + path, headers={'User-Agent': 'OurTrails/1.0 (trails.sweeneycreek.com)'}), timeout=40) as r:
+                          when = parsedate_to_datetime(r.headers['Last-Modified']); return r.read().decode('utf-8'), when
+                  except Exception as e:
+                      if i == 2: raise
+                      print('retry', path, e); time.sleep(8)
+
+          def conditions(kml):
+              found, total = {}, 0
+              for p in kml.split('<Placemark')[1:]:
+                  m = re.search(r'road_conditions_(\d+)"', p[:80])
+                  if not m: continue
+                  total += 1; n = int(m[1])
+                  name = re.search(r'<name>\s*(.*?)\s+%d\s*</name>' % n, p, re.S); text = html.unescape(html.unescape(p)); val = re.search(r'<value>\s*([a-z_,]+)\s*</value>', text)
+                  if not name or not val or name[1] != val[1]: raise SystemExit('Stretch %d says two different things' % n)
+                  if n in WANT: found[str(n)] = val[1]
+              if total < 300: raise SystemExit('Only %d stretches in the state file' % total)
+              if len(found) < 20: raise SystemExit('Only %d of our %d stretches found' % (len(found), len(WANT)))
+              return found
+
+          def events(raw, only_closed=False):
+              out = []
+              for f in json.loads(raw)['features']:
+                  p = f['properties']; lon, lat = map(float, f['geometry']['coordinates'][:2])
+                  if not (BOX[0] < lat < BOX[1] and BOX[2] < lon < BOX[3]): continue
+                  text = html.unescape(re.sub(r'<br\s*/?>', '\n', p.get('report') or '')); text = re.sub(r'<[^>]*>', '', text).strip()
+                  if only_closed and not re.search(r'road closed|lane closed|delay', text, re.I): continue
+                  out.append([str(p.get('event_id')), p.get('headline') or 'Notice', p.get('location_description') or p.get('route') or '', text[:600], int(p.get('last_update') or 0)])
+              return out
+
+          def build():
+              kml, t1 = get('/kml/mdt_conditions.kml'); ev, t2 = get('/geojson/icons/metadata/icons.events.geojson'); con, t3 = get('/geojson/icons/metadata/icons.construction.geojson')
+              now = datetime.now(timezone.utc); old = min(t1, t2, t3)
+              if (now - old).total_seconds() > 3 * 3600: raise SystemExit('The state file is old: %s' % old)
+              return {'got': now.isoformat(timespec='seconds'), 'state': old.isoformat(timespec='seconds'), 'roads': conditions(kml), 'events': events(ev) + events(con, True)}
+
+          def api(method, path, body=None):
+              r = urllib.request.Request('https://api.github.com/repos/%s/%s' % (os.environ['GITHUB_REPOSITORY'], path), method=method, data=json.dumps(body).encode() if body else None, headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'})
+              with urllib.request.urlopen(r, timeout=40) as x: t = x.read(); return json.loads(t) if t else {}
+
+          def save(d, path):
+              text = json.dumps(d, ensure_ascii=False, separators=(',', ':'))
+              for i in range(4):
+                  sha = None
+                  try: sha = api('GET', 'contents/' + path)['sha']
+                  except urllib.error.HTTPError as e:
+                      if e.code != 404: raise
+                  try: api('PUT', 'contents/' + path, {'message': 'Road reports ' + d['got'], 'content': base64.b64encode(text.encode()).decode(), **({'sha': sha} if sha else {})}); break
+                  except urllib.error.HTTPError as e:
+                      if e.code != 409 or i == 3: raise
+                      time.sleep(3)
+              api('POST', 'pages/builds')
+
+          def last_good():
+              """Hours since the file we already have was made."""
+              try: d = json.loads(base64.b64decode(api('GET', 'contents/' + os.environ['ROADS_FILE'])['content'])); return (datetime.now(timezone.utc) - datetime.fromisoformat(d['got'])).total_seconds() / 3600
+              except Exception: return 999
+
+          if __name__ == '__main__':
+              show = sys.argv[1:] == ['--print']
+              try: d = build()
+              except (Exception, SystemExit) as e:
+                  if show: raise
+                  age = last_good(); print('::warning::Nothing changed. %s. The last good copy is %.1f hours old.' % (e, age))
+                  sys.exit(1 if age > 6 else 0)  # one missed hour is not worth an email; six is
+              print(len(d['roads']), 'stretches,', len(d['events']), 'notices, state file', d['state'])
+              if show: print(json.dumps(d, indent=1))
+              else: save(d, os.environ['ROADS_FILE'])
+          PYTHON_END
+          python3 roads.py
