@@ -1,5 +1,5 @@
 # Road helper for Our Trails (trails.sweeneycreek.com).
-# Once an hour it copies the state's published road reports into roads.json. It touches nothing else.
+# Once an hour it copies the state's road reports and camera times into roads.json. It touches nothing else.
 # To stop it: Actions tab, Road helper, the three dots, Disable workflow.
 name: Road helper
 on:
@@ -21,7 +21,7 @@ jobs:
           ROADS_FILE: roads.json
         run: |
           cat > roads.py <<'PYTHON_END'
-          """Road helper for Our Trails. Copies the Montana Department of Transportation's published road reports for our area into one small file.
+          """Road helper for Our Trails. Copies the Montana Department of Transportation's road reports for our area into one small file, plus the time each of nine highway cameras last sent a picture. It never copies the pictures.
           If anything looks off it stops with an error and changes nothing, so the last good file stays and the app shows its age."""
           import base64, html, json, os, re, sys, time, urllib.error, urllib.request
           from datetime import datetime, timezone
@@ -30,6 +30,7 @@ jobs:
           BASE = os.environ.get('ROADS_BASE', 'https://mt.cdn.iteris-atis.com')
           WANT = [10840, 10842, 10844, 10848, 10851, 11502, 10673, 10647, 10707, 10704, 10703, 10584, 10585, 10594, 10448, 11445, 10449, 11446, 10450, 11447, 10451, 11448, 10839, 10525, 10528, 10635, 10636]
           BOX = (45.55, 47.65, -115.0, -113.35)
+          CAMS = ['150130-00-01', '150140-00-03', '150110-00-01', '150053-00-04', '150020-00-01', '150040-00-01', '628051-00-02', '267090-00-01', '150004-00-05']
 
           def get(path):
               for i in range(3):
@@ -59,15 +60,28 @@ jobs:
                   p = f['properties']; lon, lat = map(float, f['geometry']['coordinates'][:2])
                   if not (BOX[0] < lat < BOX[1] and BOX[2] < lon < BOX[3]): continue
                   text = html.unescape(re.sub(r'<br\s*/?>', '\n', p.get('report') or '')); text = re.sub(r'<[^>]*>', '', text).strip()
-                  if only_closed and not re.search(r'road closed|lane closed|delay', text, re.I): continue
+                  if only_closed and not re.search(r'clos(?:ed|ure)|delay', text, re.I): continue
                   out.append([str(p.get('event_id')), p.get('headline') or 'Notice', p.get('location_description') or p.get('route') or '', text[:600], int(p.get('last_update') or 0)])
               return out
+
+          def cameras():
+              """When each camera last sent a picture. Any trouble here gives an empty list, and the app goes back to linking the state's own pages."""
+              try:
+                  raw, when = get('/geojson/icons/metadata/icons.rwis.geojson')
+                  if (datetime.now(timezone.utc) - when).total_seconds() > 3 * 3600: raise ValueError('the camera list is old: %s' % when)
+                  got = {}
+                  for f in json.loads(raw)['features']:
+                      for c in f['properties'].get('cameras') or []:
+                          if c.get('id') in CAMS and str(c.get('image', '')).endswith('/rwis_images/%s.jpg' % c['id']) and int(c.get('updateTime') or 0) > 1e9: got[c['id']] = int(c['updateTime'])
+                  return got
+              except Exception as e:
+                  print('::warning::No camera times this hour. %s' % e); return {}
 
           def build():
               kml, t1 = get('/kml/mdt_conditions.kml'); ev, t2 = get('/geojson/icons/metadata/icons.events.geojson'); con, t3 = get('/geojson/icons/metadata/icons.construction.geojson')
               now = datetime.now(timezone.utc); old = min(t1, t2, t3)
               if (now - old).total_seconds() > 3 * 3600: raise SystemExit('The state file is old: %s' % old)
-              return {'got': now.isoformat(timespec='seconds'), 'state': old.isoformat(timespec='seconds'), 'roads': conditions(kml), 'events': events(ev) + events(con, True)}
+              return {'got': now.isoformat(timespec='seconds'), 'state': old.isoformat(timespec='seconds'), 'roads': conditions(kml), 'events': events(ev) + events(con, True), 'cams': cameras()}
 
           def api(method, path, body=None):
               r = urllib.request.Request('https://api.github.com/repos/%s/%s' % (os.environ['GITHUB_REPOSITORY'], path), method=method, data=json.dumps(body).encode() if body else None, headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'})
@@ -97,7 +111,7 @@ jobs:
                   if show: raise
                   age = last_good(); print('::warning::Nothing changed. %s. The last good copy is %.1f hours old.' % (e, age))
                   sys.exit(1 if age > 6 else 0)  # one missed hour is not worth an email; six is
-              print(len(d['roads']), 'stretches,', len(d['events']), 'notices, state file', d['state'])
+              print(len(d['roads']), 'stretches,', len(d['events']), 'notices,', len(d['cams']), 'camera times, state file', d['state'])
               if show: print(json.dumps(d, indent=1))
               else: save(d, os.environ['ROADS_FILE'])
           PYTHON_END
