@@ -42,14 +42,16 @@ jobs:
                       print('retry', path, e); time.sleep(8)
 
           def conditions(kml):
-              found, total = {}, 0
+              found, total, odd = {}, 0, []
               for p in kml.split('<Placemark')[1:]:
                   m = re.search(r'road_conditions_(\d+)"', p[:80])
                   if not m: continue
                   total += 1; n = int(m[1])
-                  name = re.search(r'<name>\s*(.*?)\s+%d\s*</name>' % n, p, re.S); text = html.unescape(html.unescape(p)); val = re.search(r'<value>\s*([a-z_,]+)\s*</value>', text)
-                  if not name or not val or name[1] != val[1]: raise SystemExit('Stretch %d says two different things' % n)
+                  name = re.search(r'<name>\s*(.*?)\s+%d\s*</name>' % n, p, re.S); text = html.unescape(html.unescape(p)); val = re.search(r'<value>\s*([a-z0-9_,]+)\s*</value>', text)
+                  if not name or not val or name[1] != val[1]: odd.append(n); continue  # leave this one out; the app says it has no report
                   if n in WANT: found[str(n)] = val[1]
+              if odd: print('::warning::Left out stretches that say two different things: %s' % odd[:20])
+              if len(odd) > 15: raise SystemExit('%d stretches say two different things' % len(odd))
               if total < 300: raise SystemExit('Only %d stretches in the state file' % total)
               if len(found) < 20: raise SystemExit('Only %d of our %d stretches found' % (len(found), len(WANT)))
               return found
